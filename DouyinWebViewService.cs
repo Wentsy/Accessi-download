@@ -145,29 +145,35 @@ namespace AccessiDownload
         {
             Exception lastError = null;
 
-            for (int attempt = 1; attempt <= 2; attempt++)
+            for (int attempt = 1; attempt <= 3; attempt++)
             {
                 try
                 {
-                    return await bridge.ResolveAsync(url, maxHeight, log, token);
+                    return await bridge.ResolveAsync(url, maxHeight, log, token, navigate: attempt == 1);
                 }
                 catch (Exception ex) when (!(ex is OperationCanceledException))
                 {
                     lastError = ex;
                     log?.Invoke("抖音網頁解析第 " + attempt + " 次未成功：" + ex.Message);
-                    if (attempt < 2) await Task.Delay(1500, token);
+                    if (attempt < 3)
+                    {
+                        log?.Invoke("正在讓網頁自動完成驗證並重新取得影片，無需按驗證按鈕…");
+                        await Task.Delay(attempt * 3000, token);
+                    }
                 }
             }
 
             bool retry = await bridge.PromptForVerificationAsync(
-                "抖音目前要求網頁驗證。請在下方抖音頁面完成必要的驗證或登入；完成後按「重新嘗試」。",
-                token);
+                "正在等候抖音網頁驗證；完成後會自動繼續下載。若出現滑塊或登入提示，請在下方網頁完成。",
+                url, maxHeight, log, token);
             if (!retry)
                 throw new InvalidOperationException("抖音網頁驗證尚未完成，已取消解析。", lastError);
 
+            if (bridge.VerifiedMedia != null) return bridge.VerifiedMedia;
+
             try
             {
-                return await bridge.ResolveAsync(url, maxHeight, log, token);
+                return await bridge.ResolveAsync(url, maxHeight, log, token, navigate: false);
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
@@ -278,6 +284,7 @@ namespace AccessiDownload
             using (Stream input = response.GetResponseStream())
             using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, true))
             {
+                MediaDownloadValidation.ValidateResponse(response.ContentType);
                 long total = response.ContentLength;
                 long received = 0;
                 byte[] buffer = new byte[1024 * 1024];
@@ -285,6 +292,7 @@ namespace AccessiDownload
                 int read;
                 while ((read = await input.ReadAsync(buffer, 0, buffer.Length, token)) > 0)
                 {
+                    if (received == 0) MediaDownloadValidation.ValidatePrefix(buffer, read);
                     await output.WriteAsync(buffer, 0, read, token);
                     received += read;
 
@@ -313,6 +321,7 @@ namespace AccessiDownload
                         ItemTotal = itemTotal
                     });
                 }
+                MediaDownloadValidation.ValidateLength(received, total);
             }
 
             progress?.Invoke(new DownloadProgress
@@ -478,6 +487,7 @@ namespace AccessiDownload
             private readonly Button cancelButton;
             private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
             private TaskCompletionSource<string> detailResponse;
+            public DouyinResolvedMedia VerifiedMedia { get; private set; }
             private TaskCompletionSource<bool> verificationChoice;
             private bool initialized;
 
@@ -540,6 +550,14 @@ namespace AccessiDownload
                 Controls.Add(webView);
                 Controls.Add(instruction);
                 Controls.Add(buttons);
+                FormClosing += (sender, args) =>
+                {
+                    if (verificationChoice != null && !verificationChoice.Task.IsCompleted)
+                    {
+                        args.Cancel = true;
+                        verificationChoice.TrySetResult(false);
+                    }
+                };
             }
 
             protected override bool ShowWithoutActivation { get { return true; } }
@@ -1021,12 +1039,16 @@ namespace AccessiDownload
                 string url,
                 int? maxHeight,
                 Action<string> log,
-                CancellationToken token)
+                CancellationToken token,
+                bool navigate = true)
             {
                 if (!initialized) throw new InvalidOperationException("抖音 WebView2 尚未初始化。");
 
-                detailResponse = new TaskCompletionSource<string>();
-                webView.CoreWebView2.Navigate(url);
+                if (navigate)
+                {
+                    detailResponse = new TaskCompletionSource<string>();
+                    webView.CoreWebView2.Navigate(url);
+                }
 
                 string jsonText = await WaitForPageDetailAsync(token);
                 if (string.IsNullOrWhiteSpace(jsonText))
@@ -1037,15 +1059,25 @@ namespace AccessiDownload
                     jsonText = await FetchDetailFromPageAsync(id, token);
                 }
 
-                DouyinResolvedMedia media = ParseDetail(jsonText, maxHeight, log);
-                if (media != null && !string.IsNullOrWhiteSpace(media.VideoUrl))
+                DouyinResolvedMedia media;
+                try { media = ParseDetail(jsonText, maxHeight, log); }
+                catch
+                {
+                    detailResponse = new TaskCompletionSource<string>();
+                    throw;
+                }
+                string expectedId = ExtractVideoId(url);
+                if (string.IsNullOrWhiteSpace(expectedId))
+                    expectedId = ExtractVideoId(webView.Source == null ? "" : webView.Source.AbsoluteUri);
+                if (media != null && VerificationMediaPolicy.Matches(expectedId, media.Id, media.VideoUrl))
                     return media;
+                detailResponse = new TaskCompletionSource<string>();
 
                 // The JSON schema changes frequently. If no stable URL was found,
                 // ask the actual Douyin page which resource its <video> element is
                 // playing, then inspect resource-performance entries as a fallback.
                 media = await ResolveFromPageMediaAsync(jsonText, log, token);
-                if (media != null && !string.IsNullOrWhiteSpace(media.VideoUrl))
+                if (media != null && VerificationMediaPolicy.Matches(expectedId, media.Id, media.VideoUrl))
                     return media;
 
                 throw new InvalidOperationException(
@@ -1079,31 +1111,60 @@ namespace AccessiDownload
 
             private async Task<string> FetchDetailFromPageAsync(string videoId, CancellationToken token)
             {
+                // ExecuteScriptAsync serializes a Promise instead of awaiting it.
+                // Let the page finish fetch, then read its result through a unique slot.
+                string slot = "__accessiDetail_" + Guid.NewGuid().ToString("N");
                 string script =
-                    "(async()=>{try{" +
-                    "const r=await window.fetch('/aweme/v1/web/aweme/detail/?aweme_id=" + videoId + "',{credentials:'include'});" +
-                    "const t=await r.text();return JSON.stringify({status:r.status,text:t});" +
-                    "}catch(e){return JSON.stringify({status:0,text:'',error:String(e)});}})();";
-
-                string raw = await webView.ExecuteScriptAsync(script);
-                token.ThrowIfCancellationRequested();
-
-                string inner;
-                try { inner = json.Deserialize<string>(raw); }
-                catch { inner = raw; }
-
-                var wrapper = json.Deserialize<Dictionary<string, object>>(inner);
-                int status = GetInt(wrapper, "status");
-                string text = GetString(wrapper, "text");
-                if (status >= 200 && status < 300 && !string.IsNullOrWhiteSpace(text))
-                    return text;
-
-                throw new InvalidOperationException(
-                    "抖音網頁 detail API 回應 " + status + "；可能需要完成網頁驗證。");
+                    "(()=>{const c=new AbortController();window['" + slot + "']={controller:c};" +
+                    "fetch('/aweme/v1/web/aweme/detail/?aweme_id=" + Uri.EscapeDataString(videoId) +
+                    "',{credentials:'include',signal:c.signal}).then(async r=>{" +
+                    "const text=await r.text();const s=window['" + slot + "'];" +
+                    "if(s)s.result={status:r.status,text:text};" +
+                    "}).catch(e=>{const s=window['" + slot + "'];" +
+                    "if(s)s.result={status:0,text:'',error:String(e)};});return true;})()";
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    await webView.ExecuteScriptAsync(script);
+                    for (int poll = 0; poll < 100; poll++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        string raw = await webView.ExecuteScriptAsync(
+                            "(()=>{const s=window['" + slot + "'];return s&&s.result?s.result:null;})()");
+                        token.ThrowIfCancellationRequested();
+                        if (!string.IsNullOrWhiteSpace(raw) && raw != "null")
+                        {
+                            var wrapper = json.Deserialize<Dictionary<string, object>>(raw);
+                            int status = GetInt(wrapper, "status");
+                            string text = GetString(wrapper, "text");
+                            if (status >= 200 && status < 300 && !string.IsNullOrWhiteSpace(text))
+                                return text;
+                            throw new InvalidOperationException(
+                                "抖音網頁 detail API 回應 " + status + "；可能需要完成網頁驗證。");
+                        }
+                        await Task.Delay(200, token);
+                    }
+                    throw new TimeoutException("等候抖音網頁取得影片資料逾時。");
+                }
+                finally
+                {
+                    try
+                    {
+                        await webView.ExecuteScriptAsync(
+                            "(()=>{const s=window['" + slot + "'];if(s)s.controller.abort();delete window['" + slot + "'];})()");
+                    }
+                    catch { /* The user may have closed the browser during cancellation. */ }
+                }
             }
 
-            public async Task<bool> PromptForVerificationAsync(string message, CancellationToken token)
+            public async Task<bool> PromptForVerificationAsync(string message, string originalUrl,
+                int? maxHeight, Action<string> log, CancellationToken token)
             {
+                VerifiedMedia = null;
+                // Only accept media for this task, never a recommendation playing on the page.
+                string expectedId = ExtractVideoId(originalUrl);
+                if (string.IsNullOrWhiteSpace(expectedId))
+                    expectedId = ExtractVideoId(webView.Source == null ? "" : webView.Source.AbsoluteUri);
                 instruction.Text = message;
                 instruction.AccessibleName = "抖音驗證：" + message;
                 Opacity = 1;
@@ -1115,15 +1176,47 @@ namespace AccessiDownload
                 Activate();
 
                 verificationChoice = new TaskCompletionSource<bool>();
-                retryButton.Focus();
+                ShowInTaskbar = true;
+                webView.Focus();
 
                 using (token.Register(() => verificationChoice.TrySetCanceled()))
                 {
+                    while (!verificationChoice.Task.IsCompleted)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        // Observe the real browser's response; do not reload a challenge or
+                        // repeatedly call the detail API while the user is verifying.
+                        if (detailResponse != null && detailResponse.Task.Status == TaskStatus.RanToCompletion)
+                        {
+                            string payload = detailResponse.Task.Result;
+                            detailResponse = new TaskCompletionSource<string>();
+                            try
+                            {
+                                var media = ParseDetail(payload, maxHeight, log);
+                                if (media != null && VerificationMediaPolicy.Matches(
+                                    expectedId, media.Id, media.VideoUrl))
+                                {
+                                    if (verificationChoice.TrySetResult(true))
+                                    {
+                                        VerifiedMedia = media;
+                                        log?.Invoke("已偵測到抖音驗證完成，自動繼續下載。");
+                                    }
+                                }
+                            }
+                            catch (Exception ex) when (!(ex is OperationCanceledException))
+                            {
+                                // An incomplete/error response does not prove verification passed.
+                            }
+                        }
+                        if (!verificationChoice.Task.IsCompleted)
+                            await Task.WhenAny(verificationChoice.Task, Task.Delay(500, token));
+                    }
                     bool result = await verificationChoice.Task;
                     if (result)
                     {
                         instruction.Text = "正在重新嘗試抖音網頁解析…";
                         Opacity = 0;
+                        ShowInTaskbar = false;
                         Location = new Point(-32000, -32000);
                     }
                     return result;

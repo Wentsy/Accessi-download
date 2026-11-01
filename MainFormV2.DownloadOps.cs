@@ -82,12 +82,7 @@ namespace AccessiDownload
 
         private List<string> GetInputUrls()
         {
-            return txtUrl.Text
-                .Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(value => value.Trim())
-                .Where(value => value.Length > 0)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            return ShareLinkParser.Parse(txtUrl.Text);
         }
 
         private bool ConfirmBrowserCookieAccess()
