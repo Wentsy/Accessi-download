@@ -66,7 +66,7 @@ namespace AccessiDownload
 
                     await DownloadBatchAsync(
                         request,
-                        new[] { url },
+                        new List<string> { url },
                         targetFolder,
                         paths,
                         progress,
@@ -91,16 +91,32 @@ namespace AccessiDownload
 
         private async Task DownloadBatchAsync(
             DownloadRequest request,
-            IEnumerable<string> urls,
+            List<string> urls,
             string targetFolder,
             List<string> paths,
             Action<DownloadProgress> progress,
             Action<string> log,
             CancellationToken token)
         {
-            List<string> batchUrls = urls.Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
-            if (batchUrls.Count == 0) return;
+            var errors = new List<string>();
+            foreach (var batch in DownloadBatch.Split(urls))
+            {
+                token.ThrowIfCancellationRequested();
+                var result = await RunBatchAsync(request, batch, urls.Count, targetFolder,
+                    paths, progress, log, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (result.ExitCode != 0)
+                    errors.Add(FriendlyDownloadError(result.StandardError, request.Settings));
+            }
+            if (errors.Count > 0)
+                throw new InvalidOperationException(string.Join(Environment.NewLine, errors));
+        }
 
+        private async Task<ProcessResult> RunBatchAsync(
+            DownloadRequest request, DownloadBatch batch, int total, string targetFolder,
+            List<string> paths, Action<DownloadProgress> progress, Action<string> log, CancellationToken token)
+        {
+            int previousResults = paths.Count;
             var args = BuildCommonArguments(request.Settings);
             args.Add(request.DownloadPlaylist ? "--yes-playlist" : "--no-playlist");
             args.Add("--newline");
@@ -125,9 +141,10 @@ namespace AccessiDownload
 
             if (request.AudioOnly) BuildAudioArguments(args, request);
             else BuildVideoArguments(args, request);
-            args.AddRange(batchUrls);
+            batch.AddDownloadOptions(args);
+            args.AddRange(batch.Urls);
 
-            ProcessResult result = await RunStreamingAsync(args, line =>
+            return await RunStreamingAsync(args, line =>
             {
                 if (string.IsNullOrWhiteSpace(line)) return;
                 if (line.StartsWith("PROGRESS|", StringComparison.Ordinal))
@@ -136,17 +153,12 @@ namespace AccessiDownload
 
                     // For ordinary multi-URL batches, the number of input URLs is the
                     // reliable total. Playlist batches get their own index/count from yt-dlp.
-                    if (!request.DownloadPlaylist && batchUrls.Count > 1)
+                    if (!request.DownloadPlaylist)
                     {
                         int completed;
-                        lock (paths) completed = paths.Count;
-                        parsed.ItemIndex = Math.Min(batchUrls.Count, completed + 1);
-                        parsed.ItemTotal = batchUrls.Count;
-                    }
-                    else if (!request.DownloadPlaylist && batchUrls.Count == 1)
-                    {
-                        parsed.ItemIndex = 1;
-                        parsed.ItemTotal = 1;
+                        lock (paths) completed = paths.Count - previousResults;
+                        parsed.ItemIndex = batch.Offset + Math.Min(batch.Urls.Count, completed + 1);
+                        parsed.ItemTotal = total;
                     }
 
                     progress?.Invoke(parsed);
@@ -165,8 +177,6 @@ namespace AccessiDownload
                 log?.Invoke(line);
             }, token).ConfigureAwait(false);
 
-            if (result.ExitCode != 0)
-                throw new InvalidOperationException(FriendlyDownloadError(result.StandardError, request.Settings));
         }
 
         private async Task<PlaylistProbe> ProbePlaylistAsync(

@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System.Linq;
 using System;
 using System.IO;
 using System.Text;
@@ -7,6 +9,18 @@ class Program {
  static void Check(bool ok) { checks++; if(!ok) throw new Exception("Check " + checks); }
  static void Reject(Action action) { try {action();} catch(InvalidDataException) {checks++; return;} throw new Exception("Expected rejection"); }
  static void Main() {
+ var inputs = new List<string> { "https://example.com/?b23.tv", "https://WWW.BILIBILI.COM/video/BV1",
+    "https://b23.tv/abc", "https://bilibili.com.example.org/", "https://fakebilibili.com/",
+    "https://bilibili.com/video/BV2", "https://bili2233.cn/a" };
+ var groups = DownloadBatch.Split(inputs).ToList();
+ Check(groups.Select(g => g.Offset).SequenceEqual(new[] { 0, 1, 3, 5 }));
+ Check(groups.SelectMany(g => g.Urls).SequenceEqual(inputs));
+ foreach (var group in groups) {
+    var args = new List<string>();
+    group.AddDownloadOptions(args);
+    Check(group.Offset == 1 || group.Offset == 5
+        ? args.SequenceEqual(new[] { "--http-chunk-size", "10M" }) : args.Count == 0);
+ }
  var urls=ShareLinkParser.Parse("分享影片 https://v.douyin.com/AbC/ 複製連結\n小紅書 https://www.xiaohongshu.com/explore/abc?xsec_token=Ab%2BC=&xsec_source=pc_share。\nhttps://v.douyin.com/AbC/\nhttps://v.douyin.com/abc/");
  Check(urls.Count==3); Check(urls[1].EndsWith("xsec_token=Ab%2BC=&xsec_source=pc_share")); Check(urls[2].EndsWith("abc/"));
  Reject(()=>MediaDownloadValidation.ValidateResponse("text/html; charset=utf-8"));
