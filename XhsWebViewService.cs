@@ -120,13 +120,15 @@ namespace AccessiDownload
             {
                 try
                 {
-                    return await bridge.ResolveAsync(url, log, token);
+                    return await bridge.ResolveAsync(url, log, token, attempt == 1);
                 }
                 catch (Exception ex) when (!(ex is OperationCanceledException))
                 {
                     lastError = ex;
                     log?.Invoke("小紅書網頁解析第 " + attempt + " 次未成功：" + ex.Message);
-                    if (attempt < 2) await Task.Delay(1200, token);
+                    if (attempt < 2 && !await bridge.PromptForVerificationAsync(
+                        "小紅書解析未成功。若頁面要求登入或驗證，請完成後按重新嘗試；也可取消並檢查分享網址是否完整。", token))
+                        throw new OperationCanceledException("已取消小紅書解析。", token);
                 }
             }
 
@@ -155,14 +157,25 @@ namespace AccessiDownload
 
             try
             {
-                await DownloadFileAsync(
-                    media.VideoUrl,
-                    tempPath,
-                    media.SourcePageUrl,
-                    itemIndex,
-                    itemTotal,
-                    progress,
-                    token);
+                var candidates = new[] { media.VideoUrl }.Concat(media.VideoCandidates)
+                    .Where(value => !string.IsNullOrWhiteSpace(value)).Distinct().Take(5).ToList();
+                for (int candidateIndex = 0; candidateIndex < candidates.Count; candidateIndex++)
+                {
+                    try
+                    {
+                        await DownloadFileAsync(candidates[candidateIndex], tempPath,
+                            media.SourcePageUrl, itemIndex, itemTotal, progress, token);
+                        break;
+                    }
+                    catch (WebException ex) when (!token.IsCancellationRequested
+                        && MediaDownloadValidation.CanTryAlternative(ex)
+                        && candidateIndex + 1 < candidates.Count)
+                    {
+                        ex.Response?.Dispose();
+                        TryDelete(tempPath);
+                        log?.Invoke("小紅書影音網址已失效，改試頁面提供的備援網址。");
+                    }
+                }
 
                 if (request.AudioOnly)
                 {
@@ -225,6 +238,7 @@ namespace AccessiDownload
             using (var output = new FileStream(
                 destination, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, true))
             {
+                MediaDownloadValidation.ValidateResponse(response.ContentType);
                 long total = response.ContentLength;
                 long received = 0;
                 byte[] buffer = new byte[1024 * 1024];
@@ -233,6 +247,7 @@ namespace AccessiDownload
 
                 while ((read = await input.ReadAsync(buffer, 0, buffer.Length, token)) > 0)
                 {
+                    if (received == 0) MediaDownloadValidation.ValidatePrefix(buffer, read);
                     await output.WriteAsync(buffer, 0, read, token);
                     received += read;
 
@@ -264,6 +279,7 @@ namespace AccessiDownload
                         ItemTotal = itemTotal
                     });
                 }
+                MediaDownloadValidation.ValidateLength(received, total);
             }
 
             progress?.Invoke(new DownloadProgress
@@ -436,6 +452,7 @@ namespace AccessiDownload
             public string Id { get; set; }
             public string Title { get; set; }
             public string VideoUrl { get; set; }
+            public List<string> VideoCandidates { get; set; } = new List<string>();
             public string SourcePageUrl { get; set; }
         }
 
@@ -445,6 +462,10 @@ namespace AccessiDownload
             private readonly JavaScriptSerializer json =
                 new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
             private bool initialized;
+            private readonly Label instruction;
+            private readonly Button retryButton;
+            private readonly Button cancelButton;
+            private TaskCompletionSource<bool> verificationChoice;
 
             public XhsBridgeForm()
             {
@@ -456,6 +477,46 @@ namespace AccessiDownload
                 ShowInTaskbar = false;
                 Opacity = 0;
 
+                instruction = new Label
+                {
+                    Dock = DockStyle.Top,
+                    AutoSize = false,
+                    Height = 54,
+                    Padding = new Padding(10),
+                    Text = "正在使用小紅書網頁解析影片…",
+                    AccessibleName = "小紅書網頁解析狀態"
+                };
+
+                var buttons = new FlowLayoutPanel
+                {
+                    Dock = DockStyle.Bottom,
+                    Height = 48,
+                    FlowDirection = FlowDirection.LeftToRight,
+                    Padding = new Padding(8)
+                };
+                retryButton = new Button
+                {
+                    Text = "完成驗證後重新嘗試 (&R)",
+                    AutoSize = true,
+                    AccessibleName = "完成小紅書驗證後重新嘗試"
+                };
+                cancelButton = new Button
+                {
+                    Text = "取消 (&C)",
+                    AutoSize = true,
+                    AccessibleName = "取消小紅書網頁解析"
+                };
+                retryButton.Click += (s, e) =>
+                {
+                    verificationChoice?.TrySetResult(true);
+                };
+                cancelButton.Click += (s, e) =>
+                {
+                    verificationChoice?.TrySetResult(false);
+                };
+                buttons.Controls.Add(retryButton);
+                buttons.Controls.Add(cancelButton);
+
                 webView = new WebView2
                 {
                     Dock = DockStyle.Fill,
@@ -463,6 +524,16 @@ namespace AccessiDownload
                 };
 
                 Controls.Add(webView);
+                Controls.Add(instruction);
+                Controls.Add(buttons);
+                FormClosing += (sender, args) =>
+                {
+                    if (verificationChoice != null && !verificationChoice.Task.IsCompleted)
+                    {
+                        args.Cancel = true;
+                        verificationChoice.TrySetResult(false);
+                    }
+                };
             }
 
             protected override bool ShowWithoutActivation { get { return true; } }
@@ -499,10 +570,39 @@ namespace AccessiDownload
                 initialized = true;
             }
 
+            public async Task<bool> PromptForVerificationAsync(string message, CancellationToken token)
+            {
+                instruction.Text = message;
+                instruction.AccessibleName = "小紅書驗證：" + message;
+                Opacity = 1;
+                Location = new Point(
+                    Math.Max(0, (Screen.PrimaryScreen.WorkingArea.Width - Width) / 2),
+                    Math.Max(0, (Screen.PrimaryScreen.WorkingArea.Height - Height) / 2));
+                WindowState = FormWindowState.Normal;
+                BringToFront();
+                Activate();
+
+                verificationChoice = new TaskCompletionSource<bool>();
+                retryButton.Focus();
+
+                using (token.Register(() => verificationChoice.TrySetCanceled()))
+                {
+                    bool result = await verificationChoice.Task;
+                    if (result)
+                    {
+                        instruction.Text = "正在重新嘗試小紅書網頁解析…";
+                        Opacity = 0;
+                        Location = new Point(-32000, -32000);
+                    }
+                    return result;
+                }
+            }
+
             public async Task<XhsResolvedMedia> ResolveAsync(
                 string url,
                 Action<string> log,
-                CancellationToken token)
+                CancellationToken token,
+                bool tryHttp = true)
             {
                 if (!initialized)
                     throw new InvalidOperationException("小紅書 WebView2 尚未初始化。");
@@ -511,7 +611,7 @@ namespace AccessiDownload
                 // visitors to login while the mobile web still renders the public note.
                 try
                 {
-                    XhsPageData httpData = await ResolveWithHttpAsync(url, log, token);
+                    XhsPageData httpData = tryHttp ? await ResolveWithHttpAsync(url, log, token) : null;
                     if (httpData != null && !string.IsNullOrWhiteSpace(httpData.VideoUrl))
                     {
                         log?.Invoke("小紅書 HTTP 解析成功，未使用瀏覽器頁面。");
@@ -520,6 +620,7 @@ namespace AccessiDownload
                             Id = httpData.Id,
                             Title = httpData.Title,
                             VideoUrl = httpData.VideoUrl,
+                            VideoCandidates = httpData.VideoCandidates,
                             SourcePageUrl = httpData.SourcePageUrl
                         };
                     }
@@ -556,6 +657,7 @@ namespace AccessiDownload
                                 Id = data.Id,
                                 Title = data.Title,
                                 VideoUrl = data.VideoUrl,
+                                VideoCandidates = data.VideoCandidates,
                                 SourcePageUrl = page
                             };
                         }
@@ -744,6 +846,15 @@ namespace AccessiDownload
                     SourcePageUrl = GetString(wrapper, "href")
                 };
 
+                object candidateValues;
+                if (wrapper.TryGetValue("videoCandidates", out candidateValues)
+                    && candidateValues is System.Collections.IEnumerable && !(candidateValues is string))
+                    foreach (object candidate in (System.Collections.IEnumerable)candidateValues)
+                    {
+                        string value = Convert.ToString(candidate, CultureInfo.InvariantCulture);
+                        if (IsTrustedMediaUrl(value)) data.VideoCandidates.Add(value);
+                    }
+
                 if (string.Equals(data.Type, "normal", StringComparison.OrdinalIgnoreCase)
                     && string.IsNullOrWhiteSpace(data.VideoUrl))
                     return null;
@@ -931,6 +1042,7 @@ namespace AccessiDownload
                     Title = title,
                     Type = GetString(note, "type"),
                     VideoUrl = best,
+                    VideoCandidates = candidates.Where(IsTrustedMediaUrl).Distinct().OrderByDescending(ScoreHttpVideoUrl).ToList(),
                     SourcePageUrl = sourceUrl
                 };
             }
@@ -1244,6 +1356,7 @@ namespace AccessiDownload
             public string Title { get; set; }
             public string Type { get; set; }
             public string VideoUrl { get; set; }
+            public List<string> VideoCandidates { get; set; } = new List<string>();
             public string SourcePageUrl { get; set; }
         }
     }
